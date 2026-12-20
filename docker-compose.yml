@@ -1,0 +1,102 @@
+# ClipForge — one command local stack: `docker compose up --build`
+# Web UI: http://localhost:3000   API: http://localhost:8000/api/health
+# Put ANTHROPIC_API_KEY and ADMIN_TOKEN in .env (optional for milestone 1).
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql://clipforge:clipforge@postgres:5432/clipforge
+  REDIS_URL: redis://redis:6379/0
+  DATA_DIR: /data
+  HF_HOME: /data/cache/huggingface
+  CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+  WHISPER_MODEL: ${WHISPER_MODEL:-small}
+  WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
+  WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-sonnet-4-5}
+  ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me}
+  MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-2048}
+  DEMO_MUSIC: ${DEMO_MUSIC:-true}
+  MUSIC_VOLUME: ${MUSIC_VOLUME:-0.24}
+  RENDER_CRF: ${RENDER_CRF:-21}
+  RENDER_PRESET: ${RENDER_PRESET:-veryfast}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: clipforge
+      POSTGRES_PASSWORD: clipforge
+      POSTGRES_DB: clipforge
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U clipforge -d clipforge"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  api:
+    build: ./backend
+    environment: *backend-env
+    volumes:
+      - clipforge_data:/data
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build: ./backend
+    command: ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "--loglevel=INFO", "--concurrency=1", "-Q", "clipforge"]
+    environment: *backend-env
+    volumes:
+      - clipforge_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    restart: unless-stopped
+
+  beat:
+    build: ./backend
+    command: ["celery", "-A", "app.workers.celery_app:celery_app", "beat", "--loglevel=INFO", "-s", "/data/beat-schedule"]
+    environment: *backend-env
+    volumes:
+      - clipforge_data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_BASE: http://localhost:8000
+    environment:
+      NEXT_PUBLIC_API_BASE: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  clipforge_data:

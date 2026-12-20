@@ -1,0 +1,30 @@
+# Secrets
+.env
+.env.local
+frontend/.env.local
+
+# Data (uploads, downloads, transcripts, renders, music, local DB)
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+backend/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/next-env.d.ts
+
+# OS / editors
+.DS_Store
+*.log
+
+# TypeScript build cache
+*.tsbuildinfo
