@@ -121,8 +121,28 @@ def _create_job_with_stages(db: Session, job: Job) -> None:
     db.commit()
 
 
+QUEUE_ERROR = (
+    "The job queue is not reachable. Connect Redis to this project "
+    "(REDIS_URL or KV_URL), then try again."
+)
+
+
+class QueueUnavailable(RuntimeError):
+    """The Celery broker (Redis) cannot be reached."""
+
+
 def _enqueue(job_id: str) -> None:
-    start_job_task.apply_async(args=[job_id], retry=True)
+    try:
+        start_job_task.apply_async(args=[job_id], retry=True)
+    except Exception as exc:  # broker down, bad URL, TLS error, ...
+        raise QueueUnavailable(str(exc)) from exc
+
+
+def _discard_job(db: Session, job_id: str) -> None:
+    """Remove a new job that could not be queued, so it does not stay stuck as queued."""
+    db.execute(delete(StageRun).where(StageRun.job_id == job_id))
+    db.execute(delete(Job).where(Job.id == job_id))
+    db.commit()
 
 
 @router.post("/jobs", response_model=JobOut, status_code=202)
@@ -165,8 +185,13 @@ def create_job(
             raise HTTPException(status_code=409, detail="Could not create the job. Try again.")
         return serialize_job(db, existing)
 
+    try:
+        _enqueue(job.id)
+    except QueueUnavailable as exc:
+        log.error("Could not queue new URL job %s: %s", job.id, exc)
+        _discard_job(db, job.id)
+        raise HTTPException(status_code=503, detail=QUEUE_ERROR) from exc
     log.info("Created URL job %s for %s", job.id, clean_url)
-    _enqueue(job.id)
     db.expire_all()
     job = db.get(Job, job.id)  # type: ignore[assignment]
     return serialize_job(db, job)
@@ -245,8 +270,19 @@ def create_upload_job(
         status="queued",
     )
     _create_job_with_stages(db, job)
+    try:
+        _enqueue(job.id)
+    except QueueUnavailable as exc:
+        log.error("Could not queue new upload job %s: %s", job.id, exc)
+        _discard_job(db, job.id)
+        shutil.rmtree(job_dir, ignore_errors=True)
+        if storage.remote_enabled(settings):
+            try:
+                storage.delete_job_artifacts(job_id)
+            except storage.StorageError:
+                pass
+        raise HTTPException(status_code=503, detail=QUEUE_ERROR) from exc
     log.info("Created upload job %s (%s, %.1f MB)", job.id, job.source_filename, size / (1024 * 1024))
-    _enqueue(job.id)
     db.expire_all()
     job = db.get(Job, job.id)  # type: ignore[assignment]
     return serialize_job(db, job)
@@ -296,8 +332,13 @@ def create_upload_job_from_blob(
         status="queued",
     )
     _create_job_with_stages(db, job)
+    try:
+        _enqueue(job.id)
+    except QueueUnavailable as exc:
+        log.error("Could not queue new Blob upload job %s: %s", job.id, exc)
+        _discard_job(db, job.id)
+        raise HTTPException(status_code=503, detail=QUEUE_ERROR) from exc
     log.info("Created upload job %s from Blob (%s, %.1f MB)", job.id, job.source_filename, size / (1024 * 1024))
-    _enqueue(job.id)
     db.expire_all()
     job = db.get(Job, job.id)  # type: ignore[assignment]
     return serialize_job(db, job)
@@ -392,8 +433,16 @@ def reprocess_job(
     job.completed_at = None
     job.updated_at = now
     db.commit()
+    try:
+        _enqueue(job_id)
+    except QueueUnavailable as exc:
+        log.error("Could not queue re-processing for job %s: %s", job_id, exc)
+        job.status = "failed"
+        job.error = QUEUE_ERROR
+        job.updated_at = utcnow()
+        db.commit()
+        raise HTTPException(status_code=503, detail=QUEUE_ERROR) from exc
     log.info("Re-processing job %s (kept: %s)", job_id, ", ".join(sorted(keep_done)) or "nothing")
-    _enqueue(job_id)
     db.expire_all()
     return serialize_job(db, db.get(Job, job_id))  # type: ignore[arg-type]
 

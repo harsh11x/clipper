@@ -67,4 +67,7 @@ def health() -> dict:
         "llm_configured": bool(settings.anthropic_api_key),
         "music_demo": settings.demo_music,
         "remote_storage": storage.remote_enabled(settings),
+        "storage_backend": "vercel-blob" if storage.remote_enabled(settings) else "local",
+        "database": "postgres" if settings.database_url else "sqlite",
+        "redis_configured": bool(settings.configured_redis_url),
     }

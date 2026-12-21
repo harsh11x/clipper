@@ -79,15 +79,20 @@ class Settings(BaseSettings):
     stale_job_seconds: int = 900
 
     @property
-    def resolved_redis_url(self) -> str:
-        """REDIS_URL, or the Vercel Marketplace Redis variable, or a local Redis."""
+    def configured_redis_url(self) -> str:
+        """REDIS_URL or the Vercel Marketplace Redis variable, or "" when none is set."""
         if self.redis_url:
             return self.redis_url
         for name in ("KV_URL", "UPSTASH_REDIS_URL"):
             value = os.environ.get(name)
             if value and value.startswith("redis"):
                 return value
-        return "redis://127.0.0.1:6379/0"
+        return ""
+
+    @property
+    def resolved_redis_url(self) -> str:
+        """Configured Redis URL, or a local Redis for development."""
+        return self.configured_redis_url or "redis://127.0.0.1:6379/0"
 
     @property
     def sqlalchemy_url(self) -> str:

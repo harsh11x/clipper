@@ -17,6 +17,9 @@ export type ApiHealth = {
   llm_configured: boolean;
   music_demo: boolean;
   remote_storage: boolean;
+  storage_backend?: string;
+  database?: string;
+  redis_configured?: boolean;
 };
 
 export async function getHealth(): Promise<ApiHealth> {
