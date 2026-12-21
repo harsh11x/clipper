@@ -9,13 +9,14 @@ from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
+from ..core import storage
 from ..core.ratelimit import enforce
 from ..core.security import InvalidInputError, safe_filename, sanitize_url, upload_extension
 from ..db import SessionLocal, get_db
@@ -24,7 +25,7 @@ from ..pipeline import registry
 from ..pipeline.base import STAGE_LABELS, STAGES
 from ..pipeline.runner import ensure_stage_runs, get_or_create_run
 from ..pipeline.stages import import_stages
-from ..schemas import ClipOut, JobCreate, JobOptions, JobOut, ReprocessRequest, StageOut
+from ..schemas import BlobUploadRequest, ClipOut, JobCreate, JobOptions, JobOut, ReprocessRequest, StageOut
 from ..workers.tasks import start_job_task
 
 log = logging.getLogger(__name__)
@@ -34,7 +35,12 @@ UPLOAD_CHUNK = 1024 * 1024
 
 
 def active_stages() -> list[str]:
-    import_stages()
+    try:
+        import_stages()
+    except ImportError as exc:
+        # API-only install (Vercel API function): the worker image has the media packages.
+        log.debug("Pipeline extras are not installed here (%s); listing all stages.", exc)
+        return list(STAGES)
     return [s for s in STAGES if s in registry.REGISTRY]
 
 
@@ -221,6 +227,15 @@ def create_upload_job(
         dest.unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail="The uploaded file is empty.")
 
+    if storage.remote_enabled(settings):
+        # Vercel: the worker runs on another machine, so save the upload to Blob first.
+        try:
+            storage.put_file(dest, storage.job_rel_key(job_id, dest.name))
+        except storage.StorageError as exc:
+            dest.unlink(missing_ok=True)
+            log.error("Could not save upload for job %s to Blob: %s", job_id, exc)
+            raise HTTPException(status_code=502, detail="Could not save the uploaded file to cloud storage. Try again.") from exc
+
     job = Job(
         id=job_id,
         source_type="upload",
@@ -237,11 +252,72 @@ def create_upload_job(
     return serialize_job(db, job)
 
 
-def _has_source_file(job_dir: Path) -> bool:
+@router.post("/jobs/upload-blob", response_model=JobOut, status_code=202)
+def create_upload_job_from_blob(
+    payload: BlobUploadRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> JobOut:
+    """Create an upload job from a video the browser sent straight to Vercel Blob.
+
+    Vercel Functions reject request bodies over 4.5 MB, so large uploads skip the API
+    function and go from the browser to Blob. This endpoint checks the file and queues the job.
+    """
+    settings = get_settings()
+    enforce("uploads", settings.rate_limit_uploads_per_hour, 3600, request)
+    if not payload.rights_confirmed:
+        raise HTTPException(status_code=422, detail="You must confirm that you have the rights to use this content.")
+    try:
+        upload_extension(payload.filename)
+    except InvalidInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    blob_url = payload.blob_url.strip()
+    if not storage.remote_enabled(settings) or not storage.is_public_blob_url(blob_url):
+        raise HTTPException(status_code=422, detail="The uploaded file link is not valid.")
+    try:
+        info = storage.head(blob_url)
+    except storage.StorageError as exc:
+        log.error("Could not check uploaded blob for a new job: %s", exc)
+        raise HTTPException(status_code=502, detail="Could not check the uploaded file. Try again.") from exc
+    if info is None:
+        raise HTTPException(status_code=422, detail="The uploaded file was not found. Upload it again.")
+    size = int(info.get("size") or 0)
+    if size <= 0:
+        raise HTTPException(status_code=422, detail="The uploaded file is empty.")
+    if size > settings.max_upload_mb * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"The file is larger than the {settings.max_upload_mb} MB upload limit.")
+
+    job = Job(
+        source_type="upload",
+        source_filename=safe_filename(payload.filename),
+        source_blob_url=str(info.get("url") or blob_url),
+        rights_confirmed=True,
+        options=payload.options.model_dump(),
+        status="queued",
+    )
+    _create_job_with_stages(db, job)
+    log.info("Created upload job %s from Blob (%s, %.1f MB)", job.id, job.source_filename, size / (1024 * 1024))
+    _enqueue(job.id)
+    db.expire_all()
+    job = db.get(Job, job.id)  # type: ignore[assignment]
+    return serialize_job(db, job)
+
+
+def _local_has_source_file(job_dir: Path) -> bool:
     return any(
         p.is_file() and p.name.startswith("source.") and p.suffix.lower() not in (".part", ".json", ".wav", ".tmp")
         for p in job_dir.glob("source.*")
     )
+
+
+def _has_source_file(job_id: str) -> bool:
+    if storage.remote_enabled():
+        try:
+            return storage.job_has_source(job_id)
+        except storage.StorageError as exc:
+            log.warning("Could not list Blob files for job %s: %s", job_id, exc)
+            return False
+    return _local_has_source_file(get_settings().jobs_dir / job_id)
 
 
 @router.post("/jobs/{job_id}/reprocess", response_model=JobOut, status_code=202)
@@ -262,16 +338,26 @@ def reprocess_job(
         raise HTTPException(status_code=409, detail="This job is still running. Wait for it to finish, then try again.")
 
     job_dir = get_settings().jobs_dir / job_id
+    remote = storage.remote_enabled()
     if payload is not None and payload.options is not None:
         job.options = payload.options.model_dump()
 
     runs = ensure_stage_runs(db, job_id)
     keep_done: set[str] = set()
     ingest_run = runs.get("ingest")
-    if ingest_run is not None and ingest_run.status == "done" and _has_source_file(job_dir):
+    if ingest_run is not None and ingest_run.status == "done" and _has_source_file(job_id):
         keep_done.add("ingest")
     transcribe_run = runs.get("transcribe")
-    if transcribe_run is not None and transcribe_run.status == "done" and (job_dir / "transcript.json").exists():
+    transcript_ready = False
+    if transcribe_run is not None and transcribe_run.status == "done":
+        if remote:
+            try:
+                transcript_ready = storage.job_file_exists(job_id, "transcript.json")
+            except storage.StorageError as exc:
+                log.warning("Could not check transcript for job %s: %s", job_id, exc)
+        else:
+            transcript_ready = (job_dir / "transcript.json").exists()
+    if transcript_ready:
         keep_done.add("transcribe")
 
     now = utcnow()
@@ -289,6 +375,11 @@ def reprocess_job(
         run.updated_at = now
 
     db.execute(delete(Clip).where(Clip.job_id == job_id))
+    if remote:
+        try:
+            storage.delete_job_artifacts(job_id)
+        except storage.StorageError as exc:
+            log.warning("Could not delete old Blob files for job %s: %s", job_id, exc)
     for name in ("clips", "reframe", "edit", "captions"):
         shutil.rmtree(job_dir / name, ignore_errors=True)
     (job_dir / "clips.zip").unlink(missing_ok=True)
@@ -322,6 +413,14 @@ def get_transcript(job_id: str, db: Session = Depends(get_db)) -> JSONResponse:
         raise HTTPException(status_code=404, detail="Job not found.")
     path = get_settings().jobs_dir / job_id / "transcript.json"
     if not path.exists():
+        if storage.remote_enabled():
+            try:
+                data = storage.job_json(job_id, "transcript.json")
+            except storage.StorageError as exc:
+                log.warning("Could not load transcript for job %s: %s", job_id, exc)
+                raise HTTPException(status_code=502, detail="Could not load the transcript right now.") from exc
+            if data is not None:
+                return JSONResponse(content=data)
         raise HTTPException(status_code=404, detail="The transcript is not ready yet.")
     return JSONResponse(content=json.loads(path.read_text(encoding="utf-8")))
 
@@ -335,6 +434,22 @@ def get_source(job_id: str, db: Session = Depends(get_db)) -> FileResponse:
     for p in sorted(job_dir.glob("source.*")):
         if p.suffix.lower() not in (".part", ".json", ".wav", ".tmp"):
             return FileResponse(p, filename=p.name)
+    if storage.remote_enabled():
+        try:
+            entries = storage.job_prefix_entries(job_id)
+        except storage.StorageError as exc:
+            log.warning("Could not list source files for job %s: %s", job_id, exc)
+            entries = []
+        for item in sorted(entries, key=lambda e: e["rel"]):
+            rel = item["rel"]
+            if "/" in rel or not rel.startswith("source.") or rel.lower().endswith((".part", ".json", ".wav", ".tmp")):
+                continue
+            try:
+                info = storage.head(item["pathname"])
+            except storage.StorageError:
+                info = None
+            if info is not None:
+                return RedirectResponse(info["download_url"], status_code=307)
     raise HTTPException(status_code=404, detail="The source video is not ready yet.")
 
 
@@ -462,6 +577,15 @@ def clip_video(job_id: str, clip_id: str, request: Request, download: int = 0, d
     clip = _get_clip_or_404(db, job_id, clip_id)
     if clip.status != "rendered" or not clip.video_path:
         raise HTTPException(status_code=404, detail="This clip is not rendered yet.")
+    if storage.remote_enabled():
+        try:
+            info = storage.head(storage.job_rel_key(job_id, clip.video_path))
+        except storage.StorageError as exc:
+            log.warning("Could not look up clip %s in Blob: %s", clip.id, exc)
+            info = None
+        if info is None:
+            raise HTTPException(status_code=404, detail="This clip is not rendered yet.")
+        return RedirectResponse(info["download_url"] if download else info["url"], status_code=307)
     path = get_settings().jobs_dir / job_id / clip.video_path
     return _stream_file(path, request, "video/mp4", filename=f"clip-{clip.index + 1:02d}.mp4", attachment=bool(download))
 
@@ -472,9 +596,16 @@ def clip_thumbnail(job_id: str, clip_id: str, db: Session = Depends(get_db)):
     if not clip.thumb_path:
         raise HTTPException(status_code=404, detail="This clip has no thumbnail yet.")
     path = get_settings().jobs_dir / job_id / clip.thumb_path
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="This clip has no thumbnail yet.")
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+    if path.exists():
+        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+    if storage.remote_enabled():
+        try:
+            info = storage.head(storage.job_rel_key(job_id, clip.thumb_path))
+        except storage.StorageError:
+            info = None
+        if info is not None:
+            return RedirectResponse(info["url"], status_code=307)
+    raise HTTPException(status_code=404, detail="This clip has no thumbnail yet.")
 
 
 @router.get("/jobs/{job_id}/zip")
@@ -483,6 +614,13 @@ def job_zip(job_id: str, request: Request, db: Session = Depends(get_db)) -> Str
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
     path = get_settings().jobs_dir / job_id / "clips.zip"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="The clips are not ready yet.")
-    return _stream_file(path, request, "application/zip", filename="clipforge-clips.zip", attachment=True)
+    if path.exists():
+        return _stream_file(path, request, "application/zip", filename="clipforge-clips.zip", attachment=True)
+    if storage.remote_enabled():
+        try:
+            info = storage.head(storage.job_rel_key(job_id, "clips.zip"))
+        except storage.StorageError:
+            info = None
+        if info is not None:
+            return RedirectResponse(info["download_url"], status_code=307)
+    raise HTTPException(status_code=404, detail="The clips are not ready yet.")

@@ -6,9 +6,17 @@ from ..config import get_settings
 
 _settings = get_settings()
 
+
+def broker_url(url: str) -> str:
+    """Celery needs an explicit TLS setting for rediss:// brokers (e.g. Upstash on Vercel)."""
+    if url.startswith("rediss://") and "ssl_cert_reqs" not in url:
+        url += ("&" if "?" in url else "?") + "ssl_cert_reqs=CERT_REQUIRED"
+    return url
+
+
 celery_app = Celery(
     "clipforge",
-    broker=_settings.redis_url,
+    broker=broker_url(_settings.resolved_redis_url),
     include=["app.workers.tasks"],
 )
 

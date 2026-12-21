@@ -18,7 +18,7 @@ from ..base import ClipForgeError, PermanentError, StageContext
 from ..ingest.upload import UploadProvider
 from ..registry import register_stage
 from .captions import CaptionComposer, map_words_to_edited_timeline
-from .music import choose_track, ensure_demo_music
+from .music import choose_track, ensure_demo_music, localize_tracks
 from .renderer import ClipRenderSpec, make_thumbnail, render_clip
 from .sfx import ensure_sfx
 
@@ -95,6 +95,8 @@ def render_stage(ctx: StageContext) -> dict:
     if music_enabled:
         ensure_demo_music(ctx.db, settings)
     tracks = list(ctx.db.scalars(select(MusicTrack))) if music_enabled else []
+    if tracks:
+        localize_tracks(settings, tracks)
     used_track_ids: set[str] = set()
 
     rendered = 0

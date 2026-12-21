@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .api.jobs import active_stages, router as jobs_router
 from .api.music import router as music_router
 from .config import get_settings
+from .core import storage
 from .db import SessionLocal, init_db
 from .pipeline.render.music import ensure_demo_music
 from .pipeline.render.sfx import ensure_sfx
@@ -23,12 +24,18 @@ async def lifespan(_app: FastAPI):
     settings = get_settings()
     settings.jobs_dir.mkdir(parents=True, exist_ok=True)
     settings.music_dir.mkdir(parents=True, exist_ok=True)
-    import_stages()
+    try:
+        import_stages()
+    except ImportError as exc:
+        # Vercel API function: only the worker image installs the media pipeline packages.
+        log.info("Pipeline extras are not installed in this process (%s); the worker runs the stages.", exc)
     init_db()
     try:
         ensure_sfx(settings)
-        with SessionLocal() as db:
-            ensure_demo_music(db, settings)
+        # On Vercel the library is created on first use instead of on every cold start.
+        if not storage.remote_enabled(settings):
+            with SessionLocal() as db:
+                ensure_demo_music(db, settings)
     except Exception as exc:  # music is optional; never block startup
         log.warning("Could not prepare music/sfx assets: %s", exc)
     log.info("ClipForge API ready. data_dir=%s stages=%s", settings.data_dir, active_stages())
@@ -59,4 +66,5 @@ def health() -> dict:
         "whisper_model": settings.whisper_model,
         "llm_configured": bool(settings.anthropic_api_key),
         "music_demo": settings.demo_music,
+        "remote_storage": storage.remote_enabled(settings),
     }

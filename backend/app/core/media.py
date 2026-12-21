@@ -89,12 +89,32 @@ def probe_media(path: Path) -> MediaInfo:
     )
 
 
+def _probe_audio_duration_mutagen(path: Path) -> float:
+    """Read an audio file's duration without FFmpeg (the Vercel API function has no ffprobe)."""
+    try:
+        from mutagen import File as MutagenFile
+    except ImportError as exc:  # pragma: no cover - mutagen is a declared dependency
+        raise MediaError("FFprobe is not available to read this audio file.") from exc
+    try:
+        audio = MutagenFile(str(path))
+    except Exception as exc:  # mutagen raises several error types for bad files
+        raise MediaError("FFprobe could not read this audio file.") from exc
+    info = getattr(audio, "info", None) if audio is not None else None
+    duration = float(getattr(info, "length", 0.0) or 0.0)
+    if duration <= 0:
+        raise MediaError("This file is not valid audio or has no audio stream.")
+    return duration
+
+
 def probe_audio_duration(path: Path) -> float:
-    """Duration in seconds of any audio file readable by ffprobe. Raises MediaError otherwise."""
+    """Duration in seconds of any audio file. Uses ffprobe, or mutagen when ffprobe is missing."""
     if not path.exists() or path.stat().st_size == 0:
         raise MediaError("The audio file is missing or empty.")
     cmd = ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        return _probe_audio_duration_mutagen(path)
     if proc.returncode != 0:
         raise MediaError("FFprobe could not read this audio file.")
     try:

@@ -1,6 +1,40 @@
 import type { Job, JobOptions, MusicMood, MusicTrack, Transcript } from "./types";
 
-export const API_BASE = (process.env.NEXT_PUBLIC_API_BASE ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
+// On Vercel Services (and under `vercel dev`) the browser talks to the backend through the
+// same domain: the /api/(.*) rewrite sends /api/* to the backend service (see vercel.json).
+// So an empty base means same-origin requests.
+// Native local dev (next dev on :3100, API on :8000) keeps the local API URL unless VERCEL is set.
+const configuredApiBase = process.env.NEXT_PUBLIC_API_BASE;
+const defaultApiBase =
+  process.env.NODE_ENV === "development" && !process.env.VERCEL ? "http://127.0.0.1:8000" : "";
+export const API_BASE = (configuredApiBase ?? defaultApiBase).replace(/\/+$/, "");
+
+export type ApiHealth = {
+  status: string;
+  version: string;
+  stages: string[];
+  whisper_model: string;
+  llm_configured: boolean;
+  music_demo: boolean;
+  remote_storage: boolean;
+};
+
+export async function getHealth(): Promise<ApiHealth> {
+  const res = await fetch(`${API_BASE}/api/health`, { cache: "no-store" });
+  return parseResponse<ApiHealth>(res);
+}
+
+// Upload a file from the browser straight to Vercel Blob (via the /blob-upload token route).
+// Vercel Functions reject bodies over 4.5 MB, so this is used when the API runs on Vercel.
+async function uploadToBlob(file: File, kind: "video" | "music", multipart: boolean): Promise<{ url: string }> {
+  const { upload } = await import("@vercel/blob/client");
+  return upload(file.name, file, {
+    access: "public",
+    handleUploadUrl: "/blob-upload",
+    clientPayload: JSON.stringify({ kind }),
+    multipart,
+  });
+}
 
 export class ApiError extends Error {
   status: number;
@@ -60,6 +94,25 @@ export async function createUploadJob(input: {
   form.append("rights_confirmed", String(input.rights_confirmed));
   form.append("options", JSON.stringify(input.options));
   const res = await fetch(`${API_BASE}/api/jobs/upload`, { method: "POST", body: form });
+  return parseResponse<Job>(res);
+}
+
+export async function createBlobUploadJob(input: {
+  file: File;
+  rights_confirmed: boolean;
+  options: JobOptions;
+}): Promise<Job> {
+  const blob = await uploadToBlob(input.file, "video", true);
+  const res = await fetch(`${API_BASE}/api/jobs/upload-blob`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      blob_url: blob.url,
+      filename: input.file.name,
+      rights_confirmed: input.rights_confirmed,
+      options: input.options,
+    }),
+  });
   return parseResponse<Job>(res);
 }
 
@@ -129,7 +182,25 @@ export function trackAudioUrl(trackId: string): string {
 export async function uploadMusic(
   input: { file: File; title: string; artist: string; mood: MusicMood; energy: number; bpm: number | null },
   adminToken: string,
+  remoteStorage = false,
 ): Promise<MusicTrack> {
+  if (remoteStorage) {
+    const blob = await uploadToBlob(input.file, "music", false);
+    const res = await fetch(`${API_BASE}/api/music/blob`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Token": adminToken },
+      body: JSON.stringify({
+        blob_url: blob.url,
+        filename: input.file.name,
+        title: input.title,
+        artist: input.artist,
+        mood: input.mood,
+        energy: input.energy,
+        bpm: input.bpm,
+      }),
+    });
+    return parseResponse<MusicTrack>(res);
+  }
   const form = new FormData();
   form.append("file", input.file);
   form.append("title", input.title);
@@ -144,6 +215,7 @@ export async function uploadMusic(
   });
   return parseResponse<MusicTrack>(res);
 }
+
 
 export async function updateMusic(
   trackId: string,

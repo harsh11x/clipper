@@ -1,0 +1,29 @@
+# Files that must not be uploaded to Vercel as part of the source.
+.freebuff
+.env
+.env.*
+!.env.example
+data/
+scripts/
+docker-compose.yml
+README.md
+
+# Python
+backend/.venv/
+backend/.pytest_cache/
+backend/tests/
+**/__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/tsconfig.tsbuildinfo
+
+# OS
+.DS_Store
+*.log

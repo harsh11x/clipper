@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { ApiError, deleteMusic, listMusic, trackAudioUrl, updateMusic, uploadMusic } from "@/lib/api";
+import { ApiError, deleteMusic, getHealth, listMusic, trackAudioUrl, updateMusic, uploadMusic } from "@/lib/api";
 import { formatDuration } from "@/lib/format";
 import { MUSIC_MOOD_OPTIONS, type MusicMood, type MusicTrack } from "@/lib/types";
 
@@ -156,7 +156,14 @@ function UploadForm({ token, onUploaded }: { token: string; onUploaded: () => Pr
     }
     setBusy(true);
     try {
-      const track = await uploadMusic({ file, title, artist, mood, energy, bpm: bpmValue }, token);
+      // On Vercel the audio goes straight from the browser to Vercel Blob (no 4.5 MB limit).
+      let remoteStorage = false;
+      try {
+        remoteStorage = (await getHealth()).remote_storage;
+      } catch {
+        remoteStorage = false;
+      }
+      const track = await uploadMusic({ file, title, artist, mood, energy, bpm: bpmValue }, token, remoteStorage);
       setMessage({ kind: "ok", text: `Added “${track.title}”.` });
       setFile(null);
       setTitle("");
@@ -165,7 +172,10 @@ function UploadForm({ token, onUploaded }: { token: string; onUploaded: () => Pr
       if (fileRef.current) fileRef.current.value = "";
       await onUploaded();
     } catch (err) {
-      setMessage({ kind: "error", text: err instanceof ApiError ? err.message : "Upload failed. Is the backend running?" });
+      setMessage({
+        kind: "error",
+        text: err instanceof ApiError || (err instanceof Error && !(err instanceof TypeError)) ? err.message : "Upload failed. Is the backend running?",
+      });
     } finally {
       setBusy(false);
     }

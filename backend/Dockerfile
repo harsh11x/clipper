@@ -13,8 +13,11 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# Writable data folder (used by Docker Compose and by the Vercel worker daemon).
+RUN mkdir -p /data
+
+COPY requirements.txt requirements-worker.txt ./
+RUN pip install --no-cache-dir -r requirements-worker.txt
 
 COPY app ./app
 

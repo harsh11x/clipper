@@ -9,7 +9,9 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from ...core import storage
 from ...core.media import MediaError, last_error_line, probe_media, run_ffmpeg
+from ...core.security import upload_extension
 from ..base import PermanentError, StageContext
 from .provider import IngestResult, ProgressFn, register_provider
 
@@ -60,6 +62,21 @@ class UploadProvider:
 
     def fetch(self, ctx: StageContext, dest_dir: Path, on_progress: ProgressFn) -> IngestResult:
         source = self.find_source(ctx.job_dir)
+        if source is None and ctx.job.source_blob_url:
+            # Vercel: the browser uploaded the file straight to Blob; fetch it to the local job folder.
+            try:
+                ext = upload_extension(ctx.job.source_filename or "video.mp4")
+            except ValueError:
+                ext = ".mp4"
+            dest = ctx.job_dir / f"source{ext}"
+            on_progress(0.1, "Fetching your uploaded video from cloud storage…")
+            try:
+                found = storage.download(ctx.job.source_blob_url, dest)
+            except storage.StorageError as exc:
+                raise PermanentError(f"The uploaded video could not be downloaded: {exc}") from exc
+            if not found:
+                raise PermanentError("The uploaded video was not found in cloud storage. Upload it again.")
+            source = dest
         if source is None:
             raise PermanentError("The uploaded file is missing.")
         on_progress(0.5, "Checking the uploaded file…")

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState, useSyncExternalStore, type DragEvent, type FormEvent } from "react";
 import AdvancedDrawer from "@/components/AdvancedDrawer";
-import { ApiError, createJob, createUploadJob } from "@/lib/api";
+import { ApiError, createBlobUploadJob, createJob, createUploadJob, getHealth } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import { readLastJob, saveLastJob, subscribeLastJob, type LastJob } from "@/lib/lastJob";
 import { DEFAULT_OPTIONS, type JobOptions } from "@/lib/types";
@@ -70,14 +70,25 @@ export default function LinkForm() {
     }
     setSubmitting(true);
     try {
-      const job =
-        mode === "url"
-          ? await createJob({ url: url.trim(), rights_confirmed: rights, options })
+      let job;
+      if (mode === "url") {
+        job = await createJob({ url: url.trim(), rights_confirmed: rights, options });
+      } else {
+        // On Vercel the file goes straight from the browser to Vercel Blob (no 4.5 MB limit).
+        let remoteStorage = false;
+        try {
+          remoteStorage = (await getHealth()).remote_storage;
+        } catch {
+          remoteStorage = false;
+        }
+        job = remoteStorage
+          ? await createBlobUploadJob({ file: file as File, rights_confirmed: rights, options })
           : await createUploadJob({ file: file as File, rights_confirmed: rights, options });
+      }
       saveLastJob(job);
       router.push(`/jobs/${job.id}`);
     } catch (err) {
-      if (err instanceof ApiError) {
+      if (err instanceof ApiError || (err instanceof Error && !(err instanceof TypeError))) {
         setError(err.message);
       } else {
         setError("Could not reach the ClipForge server. Is the backend running?");

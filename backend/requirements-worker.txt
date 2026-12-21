@@ -1,0 +1,11 @@
+# Full worker + local development dependencies (Docker image and local worker).
+# Includes the API packages plus the media pipeline: downloads, transcription, face tracking, captions.
+-r requirements.txt
+anthropic>=0.40
+yt-dlp>=2025.1.1
+faster-whisper>=1.1,<2
+# faster-whisper 1.2 calls av.open(metadata_errors=...), removed in av 17+.
+av>=14,<17
+pillow>=10
+# OpenCV 5 removed CascadeClassifier, so pin to 4.x
+opencv-python-headless>=4.10,<5

@@ -3,6 +3,8 @@ name = "clipforge-backend"
 version = "0.1.0"
 description = "ClipForge API and pipeline: long videos to ready-to-post vertical clips."
 requires-python = ">=3.11"
+# Web API + Celery client. Vercel installs these for the FastAPI service, so keep them light
+# (the Python function bundle limit is 500 MB). Pipeline packages are in requirements-worker.txt.
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.32",
@@ -10,14 +12,21 @@ dependencies = [
     "pydantic-settings>=2.6",
     "celery[redis]>=5.4",
     "redis>=5.2",
+    "python-multipart>=0.0.17",
+    "psycopg[binary]>=3.2",
+    "numpy>=1.26",
+    "vercel-blob>=0.5",
+    "mutagen>=1.47",
+]
+
+[project.optional-dependencies]
+# Media pipeline for the worker and local development: pip install -r requirements-worker.txt
+worker = [
+    "anthropic>=0.40",
     "yt-dlp>=2025.1.1",
     "faster-whisper>=1.1,<2",
     # faster-whisper 1.2 calls av.open(metadata_errors=...), removed in av 17+.
     "av>=14,<17",
-    "python-multipart>=0.0.17",
-    "anthropic>=0.40",
-    "psycopg[binary]>=3.2",
-    "numpy>=1.26",
     "pillow>=10",
     # OpenCV 5 removed CascadeClassifier (used for face tracking), so pin to 4.x.
     "opencv-python-headless>=4.10,<5",

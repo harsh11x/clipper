@@ -11,12 +11,24 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
-from ..db import SessionLocal
+from ..core import storage
+from ..db import SessionLocal, init_db
 from ..models import Job, StageRun, utcnow
 from . import registry
-from .base import STAGE_WEIGHTS, STAGES, ClipForgeError, PermanentError, StageContext
+from .base import STAGE_WEIGHTS, STAGES, ClipForgeError, PermanentError, StageContext, TransientError
 
 log = logging.getLogger(__name__)
+
+_db_ready = False
+
+
+def _ensure_db() -> None:
+    """Create tables once per process (the worker daemon can start before the API)."""
+    global _db_ready
+    if _db_ready:
+        return
+    init_db()
+    _db_ready = True
 
 
 def ensure_stage_runs(db: Session, job_id: str) -> dict[str, StageRun]:
@@ -73,6 +85,7 @@ def _next_stage_after(db: Session, job_id: str, after: str | None) -> str | None
 
 def start_job(job_id: str) -> None:
     """Queue the first unfinished stage of a job (or mark it complete)."""
+    _ensure_db()
     with SessionLocal() as db:
         job = db.get(Job, job_id)
         if job is None or job.status in ("completed", "failed", "cancelled"):
@@ -116,11 +129,13 @@ def _advance(job_id: str, completed_stage: str) -> None:
 
 def run_stage(job_id: str, stage: str, try_number: int = 1) -> None:
     """Run one stage. Idempotent: a finished stage is skipped and the pipeline moves on."""
+    _ensure_db()
     fn = registry.REGISTRY.get(stage)
     if fn is None:
         raise PermanentError(f"Stage '{stage}' is not available in this build.")
 
     settings = get_settings()
+    remote = storage.remote_enabled(settings)
     db = SessionLocal()
     ctx: StageContext | None = None
     try:
@@ -152,6 +167,12 @@ def run_stage(job_id: str, stage: str, try_number: int = 1) -> None:
 
         job_dir = settings.jobs_dir / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
+        if remote:
+            # Vercel: pull the files saved by earlier stages (or the API upload) into this machine's disk.
+            try:
+                storage.pull_job(job_id, job_dir)
+            except Exception as exc:
+                raise TransientError(f"Could not load the job files from cloud storage: {exc}") from exc
         ctx = StageContext(job_id=job_id, settings=settings, db=db, job=job, stage=stage, run=run, job_dir=job_dir)
 
         try:
@@ -161,6 +182,14 @@ def run_stage(job_id: str, stage: str, try_number: int = 1) -> None:
         except Exception as exc:  # unexpected bug or library error
             log.error("Stage %s for job %s crashed:\n%s", stage, job_id, traceback.format_exc())
             raise PermanentError(f"Unexpected error in {stage}: {exc}") from exc
+
+        if remote:
+            # Vercel: save this stage's files before the next stage (maybe on another machine) starts.
+            try:
+                storage.push_job(job_id, job_dir)
+            except Exception as exc:
+                log.error("Stage %s for job %s: cloud storage upload failed: %s", stage, job_id, exc)
+                raise TransientError(f"Could not save the results to cloud storage: {exc}") from exc
 
         run = get_or_create_run(db, job_id, stage)
         job = db.get(Job, job_id)  # type: ignore[assignment]

@@ -1,7 +1,12 @@
 # Secrets
 .env
 .env.local
+.env.docker
 frontend/.env.local
+
+# Vercel
+.vercel
+frontend/.vercel
 
 # Data (uploads, downloads, transcripts, renders, music, local DB)
 data/

@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ...config import Settings
+from ...core import storage
 from ...models import MusicTrack
 from ...schemas import MUSIC_MOODS
 
@@ -186,24 +187,41 @@ DEMO_TRACKS: list[dict[str, Any]] = [
 ]
 
 
+def _ensure_demo_file(settings: Settings, spec: dict[str, Any], wav_path: Path, remote: bool) -> int:
+    """Make sure one demo track exists (local file and, when remote, in Blob). Returns its size."""
+    if remote:
+        info = storage.music_head(wav_path.name)
+        if info is not None:
+            # Already in Blob: no need to generate it again (the worker downloads it in render).
+            if not wav_path.exists():
+                return int(info.get("size") or 0)
+            return wav_path.stat().st_size
+    if not wav_path.exists():
+        log.info("Generating demo music track %s", spec["title"])
+        stereo = _synth_track(
+            bpm=spec["bpm"], duration=36.0, progression=spec["progression"], drums=spec["drums"],
+            seed=spec["seed"], brightness=spec["brightness"], pad_level=spec["pad_level"],
+        )
+        _write_wav(wav_path, stereo)
+    size = wav_path.stat().st_size
+    if remote:
+        storage.upload_music_file(wav_path, wav_path.name)
+    return size
+
+
 def generate_demo_tracks(settings: Settings) -> list[MusicTrack]:
     """Create the demo tracks on disk (about 36 s each, looped by the renderer)."""
     settings.music_dir.mkdir(parents=True, exist_ok=True)
+    remote = storage.remote_enabled(settings)
     out: list[MusicTrack] = []
     for spec in DEMO_TRACKS:
         track_id = f"demo{spec['mood'][:4]}"
         wav_path = settings.music_dir / f"{track_id}.wav"
-        if not wav_path.exists():
-            log.info("Generating demo music track %s", spec["title"])
-            stereo = _synth_track(
-                bpm=spec["bpm"], duration=36.0, progression=spec["progression"], drums=spec["drums"],
-                seed=spec["seed"], brightness=spec["brightness"], pad_level=spec["pad_level"],
-            )
-            _write_wav(wav_path, stereo)
+        size = _ensure_demo_file(settings, spec, wav_path, remote)
         out.append(
             MusicTrack(
                 id=track_id, title=spec["title"], artist=spec["artist"], mood=spec["mood"], energy=spec["energy"],
-                bpm=spec["bpm"], duration_sec=36.0, filename=wav_path.name, size_bytes=wav_path.stat().st_size,
+                bpm=spec["bpm"], duration_sec=36.0, filename=wav_path.name, size_bytes=size,
             )
         )
     return out
@@ -216,11 +234,20 @@ def ensure_demo_music(db: Session, settings: Settings) -> int:
     existing = db.scalar(select(MusicTrack).limit(1))
     if existing is not None:
         return 0
-    tracks = generate_demo_tracks(settings)
+    try:
+        tracks = generate_demo_tracks(settings)
+    except storage.StorageError as exc:
+        log.warning("Could not prepare the demo music tracks: %s", exc)
+        return 0
     db.add_all(tracks)
     db.commit()
     log.info("Music library was empty: added %s demo tracks", len(tracks))
     return len(tracks)
+
+
+def localize_tracks(settings: Settings, tracks: list[MusicTrack]) -> None:
+    """On Vercel, download library tracks that are not on this machine yet."""
+    storage.localize_music(settings, [t.filename for t in tracks if t.filename])
 
 
 # ---------------------------------------------------------------------------

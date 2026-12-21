@@ -25,6 +25,8 @@ class Job(Base):
     source_type: Mapped[str] = mapped_column(String(16), default="url")  # url | upload
     source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # On Vercel the browser uploads the file directly to Vercel Blob; this is its public URL.
+    source_blob_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     duration_sec: Mapped[float | None] = mapped_column(Float, nullable=True)

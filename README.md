@@ -20,10 +20,10 @@ ingest → transcribe → highlights → reframe → edit → render
 |---|---|
 | Web UI | Next.js 16, TypeScript, Tailwind CSS 4 |
 | API | Python 3.12, FastAPI, SQLAlchemy 2 |
-| Jobs | Celery + Redis (resumable stages, retries) |
+| Jobs | Celery + Redis (resumable stages, retries); on Vercel: a Vercel Daemon running the Celery worker + beat |
 | Media | FFmpeg, yt-dlp, faster-whisper, OpenCV (Haar face tracking), Pillow (captions) |
-| Metadata | Postgres (Docker) / SQLite (local dev) |
-| Storage | Local disk (`data/`), swappable to S3 in production |
+| Metadata | Postgres (Docker, Vercel/Neon) / SQLite (local dev) |
+| Storage | Local disk (`data/`); Vercel Blob when deployed on Vercel |
 
 ## How it works
 
@@ -99,20 +99,22 @@ capped in yt-dlp and uploads above the cap are scaled down at ingest.
 
 ```
 clipper/
+├── vercel.json                 # Vercel Services (frontend + backend) and the worker daemon
 ├── docker-compose.yml          # web, api, worker, beat, redis, postgres
 ├── .env.example
 ├── scripts/poll_job.py         # dev helper: submit a link, print live progress
 ├── data/                       # gitignored: jobs/, music/, sfx/, clipforge.db
 ├── backend/
-│   ├── pyproject.toml          # dependencies (dev + pytest config)
-│   ├── requirements.txt        # same deps for the Docker image
+│   ├── pyproject.toml          # API dependencies (Vercel) + worker extra + pytest config
+│   ├── requirements.txt        # light API dependencies (Vercel FastAPI service)
+│   ├── requirements-worker.txt # full worker dependencies (Docker image, local dev)
 │   ├── Dockerfile
 │   ├── app/
 │   │   ├── main.py             # FastAPI app, /api/health, startup (DB, demo music, SFX)
 │   │   ├── config.py  db.py  models.py  schemas.py
 │   │   ├── api/jobs.py         # jobs, uploads, SSE, transcript, clips (Range), ZIP
 │   │   ├── api/music.py        # music library (read public, changes need X-Admin-Token)
-│   │   ├── core/               # security.py, ratelimit.py, media.py (ffprobe, audio, ffmpeg helpers)
+│   │   ├── core/               # security.py, ratelimit.py, media.py (ffprobe, audio, ffmpeg), storage.py (local disk / Vercel Blob)
 │   │   ├── assets/             # haarcascade_frontalface_default.xml (OpenCV, Apache-2.0)
 │   │   ├── workers/            # celery_app.py, tasks.py
 │   │   └── pipeline/
@@ -126,6 +128,7 @@ clipper/
 │   └── tests/                  # test_security.py, test_highlights.py, test_captions.py, test_render_plan.py
 └── frontend/
     └── src/
+        ├── app/blob-upload/route.ts     # Vercel Blob client-upload token route (large uploads)
         ├── app/page.tsx                 # landing: link input, Generate, rights box, Advanced
         ├── app/jobs/[id]/page.tsx       # progress, results gallery, transcript
         ├── app/library/page.tsx         # music library + admin upload/edit/delete
@@ -160,7 +163,7 @@ redis-server --port 6379 --bind 127.0.0.1 --save "" --appendonly no
 # 2. Backend deps
 cd backend
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
+uv pip install --python .venv/bin/python -r requirements-worker.txt
 uv pip install --python .venv/bin/python pytest httpx
 
 # 3. API (terminal 1)
@@ -182,14 +185,57 @@ npm run dev -- --hostname 127.0.0.1 --port 3100
 Open http://127.0.0.1:3100. With Postgres instead of SQLite, set `DATABASE_URL` (see `.env.example`).
 Restart the API and worker after backend code changes (no auto-reload).
 
+### Option C — Deploy on Vercel (web + API + worker)
+
+The root `vercel.json` deploys the whole stack in one Vercel project:
+
+| Part | How it runs | What it does |
+|---|---|---|
+| `frontend` | Next.js service (`frontend/`), **public** on `/(.*)` | The UI. Every path except `/api/*` goes here. |
+| `backend` | FastAPI service (`backend/`, entrypoint `app.main:app`), **public** on `/api/(.*)` | REST API at `/api/*` (Python function, up to 500 MB bundle). |
+| `worker` | Vercel Daemon from `backend/Dockerfile` (production only, internal) | Celery worker with embedded beat: ingest, transcribe, highlights, reframe, edit, render. |
+
+Routing and calls:
+
+- The browser calls the API on the **same domain** (`/api/jobs`, `/api/music`, ...). The public `/api/(.*)` rewrite sends those requests to the `backend` service, so the FastAPI routes keep their `/api/...` paths unchanged.
+- No service binding is needed: the Next.js server never calls the backend. All API calls come from browser code in `frontend/src/lib/api.ts`, where `NEXT_PUBLIC_API_BASE` is empty on Vercel, so URLs are relative to the page origin.
+- `/blob-upload` is a Next.js route handler in the `frontend` service. It does not call the backend.
+- `vercel dev` runs both services under one local URL and sends `/api/*` to `backend`; it does not run the `worker` daemon (run the Celery worker as in Option B or with Docker).
+
+Functions and daemons do not share a disk, so files need Vercel Blob and metadata needs Postgres:
+
+1. Push the project to GitHub, import it in Vercel, keep **Root Directory** at the repository root, and select the **Services** framework preset.
+2. In the project's **Storage** tab add three Marketplace resources: **Neon** (Postgres, gives `DATABASE_URL`), **Upstash for Redis** (gives `REDIS_URL` or `KV_URL`) and **Vercel Blob** with **public** access. Tick *Add a read-write token env var* on the Blob store so `BLOB_READ_WRITE_TOKEN` is set for the API and the worker.
+3. Set project environment variables: `ADMIN_TOKEN`, optionally `ANTHROPIC_API_KEY`, `WHISPER_MODEL` (`base` or `small` with 2 GiB), `CORS_ORIGINS` (optional; the UI calls the API on the same domain). Leave `NEXT_PUBLIC_API_BASE` **unset**.
+4. Deploy to **Production** (daemons do not run in previews). Open the deployment URL and press **Generate**.
+
+How it works on Vercel:
+
+- Link jobs: the API saves the job in Postgres, queues it on Redis, and the worker daemon runs the six stages inside its Docker image (FFmpeg, Whisper and OpenCV live there). After every stage the worker saves the job files to Vercel Blob and the next stage loads what it needs.
+- Uploaded videos and music go **from the browser straight to Vercel Blob** through `/blob-upload` (Vercel Functions reject bodies over 4.5 MB). The API receives only the blob URL (`POST /api/jobs/upload-blob`, `POST /api/music/blob`). The worker downloads the file for ingest.
+- Clip videos, thumbnails, ZIPs, transcripts, source files and music previews are 307 redirects to the Blob URL. Blob serves byte ranges, so video seeking works. Music uploads through the API (small files) also go to Blob.
+- Without `BLOB_READ_WRITE_TOKEN` (and `STORAGE_BACKEND=auto`) the backend uses the local disk exactly as before.
+- `GET /api/health` shows `"remote_storage": true` when Blob storage is active.
+
+Vercel limits to know:
+
+- **Daemon quota.** The worker is a Vercel Daemon, production only. Hobby includes 5 Active CPU-hours and 420 GB-hours of provisioned memory per month for daemons; one 2 GiB instance running all month uses about 1460 GB-hours, so Vercel stops it before the month ends. Use Pro for a worker that runs all month (Pro also allows 4 GiB / 2 vCPUs via `resources.requests.memory` in `vercel.json`).
+- **No persistent disk on the daemon.** After a restart the worker downloads the Whisper model again; `WHISPER_MODEL=base` is faster. Job files stay in Blob (Hobby: 1 GB storage, 10 GB transfer, 2,000 upload operations per month). Delete old jobs or use Pro for bigger budgets.
+- **API duration.** Hobby functions run up to 300 s. Job creation returns at once; the job page uses SSE and falls back to polling when the stream closes.
+- **Bundle size.** The Python function must stay under 500 MB uncompressed, so the API installs only the light packages in `backend/requirements.txt` / `pyproject.toml` (no OpenCV, Whisper, PyAV or yt-dlp). The worker image installs the full set from `requirements-worker.txt`. In the API process, `active_stages()` lists all six stages when the media packages are missing. If the build still reports a size error, enable the **Large Functions** beta in the project settings.
+- **Uploads to the Blob store are public** (the store must be public). Anyone with a blob URL can read it.
+
 ## Environment
 
 See `.env.example`. The important ones:
 
 | Variable | Default | Notes |
 |---|---|---|
-| `DATABASE_URL` | empty → SQLite in `data/` | Compose sets Postgres |
-| `REDIS_URL` | `redis://127.0.0.1:6379/0` | Broker and rate limiter |
+| `DATABASE_URL` | empty → SQLite in `data/` | Compose sets Postgres; Vercel: Neon |
+| `REDIS_URL` | empty → `redis://127.0.0.1:6379/0` | Broker and rate limiter; Vercel: Upstash (`KV_URL` also works). `rediss://` URLs get TLS checked automatically |
+| `STORAGE_BACKEND` | `auto` | `auto` = Vercel Blob when `BLOB_READ_WRITE_TOKEN` is set, else local disk. `local` or `vercel` forces one |
+| `BLOB_READ_WRITE_TOKEN` | empty | Vercel Blob token. Enables cloud storage and direct browser uploads |
+| `BLOB_ACCESS` | `public` | Must match the Blob store access mode |
 | `CORS_ORIGINS` | localhost:3000 / 127.0.0.1:3000 | Add your web port if different |
 | `WHISPER_MODEL` | `small` | `base` is faster, `medium` is more accurate |
 | `ANTHROPIC_API_KEY` | empty | Enables LLM highlight scoring + titles. Without it: heuristic scoring |
@@ -200,14 +246,15 @@ See `.env.example`. The important ones:
 | `RENDER_CRF` / `RENDER_PRESET` | `21` / `veryfast` | H.264 quality / speed |
 | `MAX_UPLOAD_MB` | `2048` | Upload size limit |
 | `RATE_LIMIT_JOBS_PER_HOUR` | `20` | Per IP |
-| `NEXT_PUBLIC_API_BASE` | `http://127.0.0.1:8000` | Frontend → API base URL |
+| `NEXT_PUBLIC_API_BASE` | native local dev: `http://127.0.0.1:8000`; otherwise empty (same domain) | Leave unset on Vercel and under `vercel dev`; set it only when the UI and API are on different origins |
 
 ## API
 
 | Method | Path | What it does |
 |---|---|---|
 | `POST` | `/api/jobs` | `{url, rights_confirmed, options}` → 202 + job. Optional `Idempotency-Key` header. |
-| `POST` | `/api/jobs/upload` | Multipart: `file`, `rights_confirmed`, `options` (JSON string) → 202 + job |
+| `POST` | `/api/jobs/upload` | Multipart: `file`, `rights_confirmed`, `options` (JSON string) → 202 + job (max 4.5 MB on Vercel) |
+| `POST` | `/api/jobs/upload-blob` | `{blob_url, filename, rights_confirmed, options}` → 202 + job (file already in Vercel Blob; used on Vercel for any size) |
 | `GET` | `/api/jobs/{id}` | Job snapshot: status, progress, stages, clips |
 | `GET` | `/api/jobs/{id}/events` | SSE stream (`event: job`), safe to reconnect |
 | `GET` | `/api/jobs/{id}/clips` | Clip list with title, description, hashtags, mood, score, status |
@@ -218,10 +265,11 @@ See `.env.example`. The important ones:
 | `GET` | `/api/jobs/{id}/source` | Downloaded/uploaded source file |
 | `GET` | `/api/music` | Music library (public) |
 | `GET` | `/api/music/{track_id}/audio` | Track audio for preview |
-| `POST` | `/api/music` | Add a track (admin). Multipart: `file`, `title`, `artist`, `mood`, `energy`, `bpm` |
+| `POST` | `/api/music` | Add a track (admin). Multipart: `file`, `title`, `artist`, `mood`, `energy`, `bpm` (max 4.5 MB on Vercel) |
+| `POST` | `/api/music/blob` | Add a track (admin) from a file already in Vercel Blob: `{blob_url, filename, title, artist, mood, energy, bpm}` |
 | `PATCH` | `/api/music/{track_id}` | Change title/artist/mood/energy/bpm (admin) |
 | `DELETE` | `/api/music/{track_id}` | Delete a track and its file (admin) |
-| `GET` | `/api/health` | Status, active stages, Whisper model, LLM configured, demo music |
+| `GET` | `/api/health` | Status, active stages, Whisper model, LLM configured, demo music, `remote_storage` |
 
 Options (all have good defaults): `caption_style` (`hormozi` default, plus `pop`, `neon`, `minimal`, `karaoke`,
 `boxed`, `outline`, `gradient`), `min_clip_sec` 20 (10–60), `max_clip_sec` 60 (20–120, at least 5 s wider than min),

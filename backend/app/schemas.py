@@ -56,6 +56,27 @@ class ReprocessRequest(BaseModel):
     options: JobOptions | None = None
 
 
+class BlobUploadRequest(BaseModel):
+    """A video the browser already uploaded straight to Vercel Blob."""
+
+    blob_url: str = Field(min_length=10, max_length=1024)
+    filename: str = Field(min_length=1, max_length=255)
+    rights_confirmed: bool
+    options: JobOptions = Field(default_factory=JobOptions)
+
+
+class MusicTrackFromBlob(BaseModel):
+    """An audio track the admin browser already uploaded straight to Vercel Blob."""
+
+    blob_url: str = Field(min_length=10, max_length=1024)
+    filename: str = Field(default="", max_length=255)
+    title: str = Field(default="", max_length=200)
+    artist: str = Field(default="", max_length=200)
+    mood: str = "chill"
+    energy: int = 3
+    bpm: float | None = None
+
+
 class StageOut(BaseModel):
     stage: str
     label: str
